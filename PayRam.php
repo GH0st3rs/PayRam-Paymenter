@@ -15,8 +15,8 @@ use Illuminate\Support\Facades\Log;
 #[ExtensionMeta(
     name: 'PayRam',
     description: 'Accept crypto payments (USDC, USDT, ETH and more) through your self-hosted PayRam.',
-    version: '1.0.0',
-    author: 'Syntharion Labs',
+    version: '1.0.2',
+    author: 'GH0st3rs',
     url: 'https://docs.payram.com',
 )]
 class PayRam extends Gateway
@@ -174,6 +174,16 @@ class PayRam extends Gateway
             'url'          => $url,
         ], now()->addDays(30));
 
+        Log::info('PayRam - Payment created', [
+            'invoice_id'   => $invoice->id,
+            'reference_id' => $reference,
+            'amount'       => $amount,
+            'customer_id'  => $body['customerID'],
+            'currency'     => $body['currency'] ?? null,
+            'network'      => $body['network'] ?? null,
+            'url'          => $url,
+        ]);
+
         return $url;
     }
 
@@ -181,13 +191,19 @@ class PayRam extends Gateway
     {
         $rawBody = $request->getContent();
 
-        if (!$this->validSignature($rawBody, (string) $request->header('X-Payram-Signature'))) {
-            Log::warning('PayRam - Webhook signature check failed', ['ip' => $request->ip()]);
+        $signature = (string) $request->header('X-Payram-Signature');
+        $validSignature = $this->validSignature($rawBody, $signature);
+        $payload = json_decode($rawBody, true);
+
+        if (!$validSignature) {
+            Log::warning('PayRam - Webhook signature check failed', [
+                'ip'                => $request->ip(),
+                'signature_present' => $signature !== '',
+            ]);
 
             return response()->json(['success' => false, 'message' => 'Invalid signature'], 401);
         }
 
-        $payload = json_decode($rawBody, true);
         $reference = is_array($payload) ? ($payload['reference_id'] ?? null) : null;
         if (!is_string($reference) || $reference === '') {
             return response()->json(['success' => false, 'message' => 'Missing reference_id'], 400);
@@ -324,6 +340,13 @@ class PayRam extends Gateway
         // updates the same transaction instead of adding a second payment.
         ExtensionHelper::addPayment($invoice->id, 'PayRam', $amount, 0, $reference);
 
+        Log::info('PayRam - Invoice credited', [
+            'invoice_id'   => $invoice->id,
+            'reference_id' => $reference,
+            'amount'       => $amount,
+            'state'        => $state,
+        ]);
+
         return 'paid';
     }
 
@@ -332,10 +355,10 @@ class PayRam extends Gateway
      */
     private function fetchPayment(string $reference): array
     {
+        $url = $this->baseUrl() . '/api/v1/payment/reference/' . rawurlencode($reference);
+
         try {
-            $response = Http::withHeaders($this->headers())
-                ->timeout(15)
-                ->get($this->baseUrl() . '/api/v1/payment/reference/' . rawurlencode($reference));
+            $response = Http::withHeaders($this->headers())->timeout(15)->get($url);
         } catch (\Throwable $e) {
             Log::error('PayRam - Payment status request failed', [
                 'reference_id' => $reference,
@@ -356,6 +379,7 @@ class PayRam extends Gateway
         }
 
         $data = $response->json();
+
         if (is_array($data) && isset($data['data']) && is_array($data['data'])) {
             $data = $data['data'];
         }
